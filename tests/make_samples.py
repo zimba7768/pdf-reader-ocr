@@ -43,6 +43,15 @@ def make_text_pdf(path: str) -> None:
             page.insert_text((72, y), f"{s} (page {i + 1})", fontsize=12, fontname="helv")
             y += 24
         toc.append([1, f"Chapter {i + 1}", i + 1])
+    # Links on page 1: a web link annotation, an internal jump, and a bare URL in the text.
+    page = doc[0]
+    page.insert_text((72, 440), "Example link", fontsize=12, fontname="helv", color=(0, 0, 0.8))
+    page.insert_link({"kind": pymupdf.LINK_URI, "from": page.search_for("Example link")[0], "uri": "https://example.com"})
+    page.insert_text((72, 470), "Jump to chapter 3", fontsize=12, fontname="helv", color=(0, 0, 0.8))
+    page.insert_link({"kind": pymupdf.LINK_GOTO, "from": page.search_for("Jump to chapter 3")[0], "page": 2,
+                      "to": pymupdf.Point(0, 0)})
+    page.insert_text((72, 500), "Project site: https://github.com/zimba7768/pdf-reader-ocr.", fontsize=12, fontname="helv")
+    page.insert_text((72, 530), "Contact: (someone@example.org) or see www.example.net, thanks.", fontsize=12, fontname="helv")
     doc.set_toc(toc)
     doc.save(path)
     doc.close()

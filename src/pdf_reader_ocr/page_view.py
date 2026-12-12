@@ -15,11 +15,12 @@ from PySide6.QtWidgets import (
     QMenu,
 )
 
-from pdf_reader_ocr.document import Document
+from pdf_reader_ocr.document import Document, Link
 
 GAP = 14
 MAX_CACHE = 48
 ZOOM_MIN, ZOOM_MAX = 0.1, 8.0
+CLICK_SLOP = 4  # px the mouse may move between press and release and still count as a click
 
 
 class Tool(Enum):
@@ -29,6 +30,17 @@ class Tool(Enum):
     UNDERLINE = auto()
     NOTE = auto()
     INK = auto()
+
+
+TOOL_CURSORS = {
+    Tool.SELECT: Qt.CursorShape.IBeamCursor,
+    Tool.HAND: Qt.CursorShape.OpenHandCursor,
+    Tool.HIGHLIGHT: Qt.CursorShape.CrossCursor,
+    Tool.UNDERLINE: Qt.CursorShape.CrossCursor,
+    Tool.NOTE: Qt.CursorShape.PointingHandCursor,
+    Tool.INK: Qt.CursorShape.CrossCursor,
+}
+LINK_TOOLS = (Tool.SELECT, Tool.HAND)  # tools in which links are clickable
 
 
 class PageItem(QGraphicsItem):
@@ -90,6 +102,8 @@ class PageView(QGraphicsView):
     document_modified = Signal()
     selection_changed = Signal(str)
     status = Signal(str)
+    link_clicked = Signal(object)   # Link with kind "uri" or "file" (goto links are handled here)
+    link_hovered = Signal(str)      # description of the link under the mouse, "" when none
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -114,6 +128,10 @@ class PageView(QGraphicsView):
         self.ink_page: int | None = None
         self.ink_points: list[pymupdf.Point] = []
 
+        self._hover_link: Link | None = None
+        self._press_link: Link | None = None
+        self._press_pos = None
+
         self._scene = QGraphicsScene(self)
         self.setScene(self._scene)
         self.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
@@ -122,6 +140,8 @@ class PageView(QGraphicsView):
         self.setBackgroundBrush(QColor(82, 86, 89))
         self.setDragMode(QGraphicsView.DragMode.NoDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)  # hover feedback for links without a button held
         self.verticalScrollBar().valueChanged.connect(self._track_current_page)
 
         self._relayout_timer = QTimer(self)
@@ -137,6 +157,8 @@ class PageView(QGraphicsView):
         self.search_hits.clear()
         self.current_hit = None
         self.clear_selection()
+        self._hover_link = None
+        self._press_link = None
         self.document = document
         self.rotation = 0
         if document is None:
@@ -397,15 +419,9 @@ class PageView(QGraphicsView):
             self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         else:
             self.setDragMode(QGraphicsView.DragMode.NoDrag)
-        cursors = {
-            Tool.SELECT: Qt.CursorShape.IBeamCursor,
-            Tool.HAND: Qt.CursorShape.OpenHandCursor,
-            Tool.HIGHLIGHT: Qt.CursorShape.CrossCursor,
-            Tool.UNDERLINE: Qt.CursorShape.CrossCursor,
-            Tool.NOTE: Qt.CursorShape.PointingHandCursor,
-            Tool.INK: Qt.CursorShape.CrossCursor,
-        }
-        self.viewport().setCursor(cursors[tool])
+        self._hover_link = None
+        self.link_hovered.emit("")
+        self.viewport().setCursor(TOOL_CURSORS[tool])
 
     def _page_at(self, viewport_pos) -> tuple[int, QPointF] | None:
         scene_pos = self.mapToScene(viewport_pos)
@@ -414,7 +430,47 @@ class PageView(QGraphicsView):
                 return item.pno, item.mapFromScene(scene_pos)
         return None
 
+    # ------------------------------------------------------------------ links
+    def link_under(self, viewport_pos) -> Link | None:
+        """The link at a viewport position, or None. Only in tools where links are clickable."""
+        if not self.document or self.tool not in LINK_TOOLS:
+            return None
+        hit = self._page_at(viewport_pos)
+        if hit is None:
+            return None
+        pno, item_pt = hit
+        return self.document.link_at(pno, self.item_to_page_point(pno, item_pt))
+
+    def _update_hover(self, viewport_pos) -> None:
+        link = self.link_under(viewport_pos)
+        if link is self._hover_link:
+            return
+        self._hover_link = link
+        if link is not None:
+            self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+            self.link_hovered.emit(link.describe())
+        else:
+            self.viewport().setCursor(TOOL_CURSORS[self.tool])
+            self.link_hovered.emit("")
+
+    def activate_link(self, link: Link) -> None:
+        if link.kind == "goto":
+            self.goto_page(link.page)
+            self.status.emit(f"Jumped to page {link.page + 1}")
+        else:
+            self.link_clicked.emit(link)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        if self._hover_link is not None:
+            self._hover_link = None
+            self.viewport().setCursor(TOOL_CURSORS[self.tool])
+            self.link_hovered.emit("")
+        super().leaveEvent(event)
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
+        if self.document and event.button() == Qt.MouseButton.LeftButton:
+            self._press_pos = event.position().toPoint()
+            self._press_link = self.link_under(self._press_pos)
         if not self.document or event.button() != Qt.MouseButton.LeftButton or self.tool == Tool.HAND:
             return super().mousePressEvent(event)
         hit = self._page_at(event.position().toPoint())
@@ -457,9 +513,25 @@ class PageView(QGraphicsView):
                 self.items[self.ink_page].update()
             event.accept()
             return
+        if not event.buttons():
+            self._update_hover(event.position().toPoint())
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        # A press and release on the same link without dragging is a click on it.
+        link = None
+        if event.button() == Qt.MouseButton.LeftButton and self._press_link is not None:
+            pos = event.position().toPoint()
+            moved = (pos - self._press_pos).manhattanLength()
+            if moved <= CLICK_SLOP and self.link_under(pos) is self._press_link:
+                link = self._press_link
+        self._press_link = None
+        self._finish_release(event)
+        if link is not None:
+            self.clear_selection()
+            self.activate_link(link)
+
+    def _finish_release(self, event) -> None:
         if self._drag_start is not None:
             pno, _ = self._drag_start
             self._drag_start = None
@@ -502,6 +574,15 @@ class PageView(QGraphicsView):
         if hit is not None:
             pno, item_pt = hit
             page_pt = self.item_to_page_point(pno, item_pt)
+            link = self.document.link_at(pno, page_pt)
+            if link is not None:
+                if link.kind == "goto":
+                    menu.addAction(f"Go to page {link.page + 1}", lambda l=link: self.activate_link(l))
+                else:
+                    if link.kind == "uri":
+                        menu.addAction("Open link", lambda l=link: self.activate_link(l))
+                    menu.addAction("Copy link address", lambda l=link: QGuiApplication.clipboard().setText(l.uri))
+                menu.addSeparator()
             annots = self._annots_at(pno, page_pt)
             for annot_xref, label in annots:
                 menu.addAction(f"Delete {label}", lambda x=annot_xref, p=pno: self._delete_annot(p, x))

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 from dataclasses import dataclass, field
 
@@ -67,9 +68,41 @@ def find_tesseract(custom: str = "") -> str | None:
     return shutil.which("tesseract")
 
 
+class _QuietSubprocess:
+    """Stand-in for the ``subprocess`` module that pytesseract uses.
+
+    pytesseract hides the console window only for its main OCR call; its
+    ``--version`` and ``--list-langs`` probes spawn tesseract.exe with default
+    flags, which makes a console window flash up from a GUI app on Windows.
+    This proxy forwards everything to the real module but adds
+    CREATE_NO_WINDOW (and a null stdin) to every process it starts.
+    """
+
+    def __getattr__(self, name):
+        return getattr(subprocess, name)
+
+    @staticmethod
+    def _quiet(kwargs: dict) -> dict:
+        if os.name == "nt":
+            kwargs["creationflags"] = kwargs.get("creationflags", 0) | subprocess.CREATE_NO_WINDOW
+        if "input" not in kwargs:
+            kwargs.setdefault("stdin", subprocess.DEVNULL)
+        return kwargs
+
+    def Popen(self, *args, **kwargs):  # noqa: N802 - mirrors subprocess API
+        return subprocess.Popen(*args, **self._quiet(kwargs))
+
+    def run(self, *args, **kwargs):
+        return subprocess.run(*args, **self._quiet(kwargs))
+
+    def check_output(self, *args, **kwargs):
+        return subprocess.check_output(*args, **self._quiet(kwargs))
+
+
 def configure_tesseract(exe: str) -> None:
     import pytesseract
 
+    pytesseract.pytesseract.subprocess = _QuietSubprocess()
     pytesseract.pytesseract.tesseract_cmd = exe
     tessdata = os.path.join(os.path.dirname(exe), "tessdata")
     if os.path.isdir(tessdata) and not os.environ.get("TESSDATA_PREFIX"):

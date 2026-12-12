@@ -11,7 +11,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import pymupdf  # noqa: E402
-from PySide6.QtCore import QPointF, Qt  # noqa: E402
+from PySide6.QtCore import QPoint, Qt  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from pdf_reader_ocr.main_window import MainWindow  # noqa: E402
@@ -33,6 +34,56 @@ def main() -> int:
     assert win.open_file(os.path.join(SAMPLES, "text.pdf"))
     app.processEvents()
     assert win.document and win.document.page_count == 3
+
+    # links: real mouse clicks on the viewport (the browser launch is swapped for a recorder)
+    clicked = []
+    win.view.link_clicked.disconnect(win.open_link)
+    win.view.link_clicked.connect(clicked.append)
+    hovered = []
+    win.view.link_hovered.connect(hovered.append)
+
+    def link_pos(match):
+        link = next(l for l in win.document.links(0) if match(l))
+        item = win.view.items[0]
+        scene_pt = item.mapToScene(win.view.page_rect_to_item(0, link.rect).center())
+        win.view.centerOn(scene_pt)
+        app.processEvents()
+        return win.view.mapFromScene(scene_pt)
+
+    pos = link_pos(lambda l: l.uri == "https://example.com")
+    QTest.mouseMove(win.view.viewport(), pos)
+    app.processEvents()
+    assert hovered and hovered[-1] == "https://example.com", hovered
+    assert win.view.viewport().cursor().shape() == Qt.CursorShape.PointingHandCursor
+    QTest.mouseClick(win.view.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pos)
+    app.processEvents()
+    assert [l.uri for l in clicked] == ["https://example.com"], clicked
+
+    pos = link_pos(lambda l: l.detected and "github.com" in l.uri)
+    QTest.mouseClick(win.view.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pos)
+    app.processEvents()
+    assert clicked[-1].uri == "https://github.com/zimba7768/pdf-reader-ocr", clicked
+
+    # a drag that merely starts on a link selects text and must not follow the link
+    pos = link_pos(lambda l: l.uri == "https://example.com")
+    before = len(clicked)
+    QTest.mousePress(win.view.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pos)
+    QTest.mouseMove(win.view.viewport(), QPoint(pos.x() + 60, pos.y() + 2))
+    QTest.mouseRelease(win.view.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(pos.x() + 60, pos.y() + 2))
+    app.processEvents()
+    assert len(clicked) == before, "dragging from a link must not open it"
+
+    # links are inert while an annotation tool is active
+    win.view.set_tool(Tool.HIGHLIGHT)
+    assert win.view.link_under(pos) is None
+    win.view.set_tool(Tool.SELECT)
+
+    pos = link_pos(lambda l: l.kind == "goto")
+    QTest.mouseClick(win.view.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pos)
+    app.processEvents()
+    assert win.view.current_page() == 2, win.view.current_page()
+    win.view.clear_selection()
+
     win.view.goto_page(1)
     app.processEvents()
     assert win.page_spin.value() == 2, win.page_spin.value()

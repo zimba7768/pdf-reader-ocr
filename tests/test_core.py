@@ -119,3 +119,71 @@ def test_ocr_rotated_page(tmp_copy, tmp_path):
 
     assert any(pymupdf.Rect(word.x0, word.y0, word.x1, word.y1).intersects(h) for h in hits[0])
     check.close()
+
+
+def test_detect_uri():
+    from pdf_reader_ocr.document import detect_uri
+
+    assert detect_uri("https://example.com/a?b=1.") == "https://example.com/a?b=1"
+    assert detect_uri("(www.example.net),") == "https://www.example.net"
+    assert detect_uri("someone@example.org;") == "mailto:someone@example.org"
+    assert detect_uri("mailto:someone@example.org") == "mailto:someone@example.org"
+    for plain in ("hello", "v1.2.3", "end.", "a@b", "http://", "file.txt"):
+        assert detect_uri(plain) == "", plain
+
+
+def test_links(tmp_copy):
+    doc = Document(tmp_copy("text.pdf"))
+    links = doc.links(0)
+    found = {(l.kind, l.uri or l.page, l.detected) for l in links}
+    assert ("uri", "https://example.com", False) in found          # link annotation
+    assert ("goto", 2, False) in found                             # internal jump
+    assert ("uri", "https://github.com/zimba7768/pdf-reader-ocr", True) in found   # bare URL, trailing dot dropped
+    assert ("uri", "mailto:someone@example.org", True) in found
+    assert ("uri", "https://www.example.net", True) in found
+    assert doc.links(1) == []
+
+    # hit testing: the middle of the word "Example" is on the annotation link
+    word = next(w for w in doc.words(0) if w.text == "Example")
+    import pymupdf
+
+    centre = pymupdf.Point((word.x0 + word.x1) / 2, (word.y0 + word.y1) / 2)
+    assert doc.link_at(0, centre).uri == "https://example.com"
+    assert doc.link_at(0, pymupdf.Point(300, 700)) is None
+
+    # PyMuPDF reports link rects in rotated space; ours must stay aligned with the text.
+    doc.rotate_page(0, 90)
+    word = next(w for w in doc.words(0) if w.text == "Example")
+    centre = pymupdf.Point((word.x0 + word.x1) / 2, (word.y0 + word.y1) / 2)
+    hit = doc.link_at(0, centre)
+    assert hit is not None and hit.uri == "https://example.com"
+    doc.close()
+
+
+@pytest.mark.skipif(os.name != "nt" or not _tesseract_available(), reason="needs Windows and tesseract")
+def test_tesseract_never_opens_a_console(tmp_copy, monkeypatch):
+    """Every tesseract.exe the app starts must carry CREATE_NO_WINDOW (no console flash)."""
+    import subprocess
+
+    import pytesseract
+
+    flags_seen = []
+    real_popen = subprocess.Popen
+
+    class SpyPopen(real_popen):
+        def __init__(self, *args, **kwargs):
+            flags_seen.append((args[0] if args else kwargs.get("args"), kwargs.get("creationflags", 0)))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", SpyPopen)
+    ocr_mod.configure_tesseract(ocr_mod.find_tesseract())
+    # Call the uncached probes directly so each one really spawns a process.
+    getattr(pytesseract.get_tesseract_version, "__wrapped__", pytesseract.get_tesseract_version)()
+    assert "eng" in ocr_mod.available_languages()
+    doc = Document(tmp_copy("scan.pdf"))
+    ocr_mod.ocr_page(doc, 0, "eng", 150)
+    doc.close()
+
+    assert len(flags_seen) >= 3, flags_seen
+    missing = [cmd for cmd, flags in flags_seen if not flags & subprocess.CREATE_NO_WINDOW]
+    assert not missing, f"spawned without CREATE_NO_WINDOW: {missing}"

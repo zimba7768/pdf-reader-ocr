@@ -400,6 +400,8 @@ class MainWindow(QMainWindow):
         self.view.zoom_changed.connect(self._zoom_changed)
         self.view.document_modified.connect(self._modified)
         self.view.status.connect(lambda s: self.statusBar().showMessage(s, 3000))
+        self.view.link_clicked.connect(self.open_link)
+        self.view.link_hovered.connect(self._link_hovered)
         self.thumbs.page_selected.connect(self.view.goto_page)
         self.outline.page_selected.connect(self.view.goto_page)
 
@@ -806,6 +808,34 @@ class MainWindow(QMainWindow):
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(ocr_mod.results_to_text(results))
         self.statusBar().showMessage(f"Exported text to {path}", 5000)
+
+    # ---------------------------------------------------------------- links
+    def _link_hovered(self, text: str) -> None:
+        if text:
+            self.statusBar().showMessage(text)
+        else:
+            self.statusBar().clearMessage()
+
+    def open_link(self, link) -> None:
+        """Open a web / e-mail link in the system's default app.
+
+        Only http, https and mailto are followed. PDFs can carry links that
+        launch local files or use other URL schemes; those are shown, not run.
+        """
+        url = QUrl(link.uri)
+        scheme = url.scheme().lower()
+        if link.kind == "uri" and url.isValid() and scheme in ("http", "https", "mailto"):
+            if QDesktopServices.openUrl(url):
+                self.statusBar().showMessage(f"Opened {link.uri}", 4000)
+            else:
+                QMessageBox.warning(self, "Open link", f"Windows could not open this link:\n{link.uri}")
+            return
+        QMessageBox.information(
+            self, "Link not opened",
+            "For safety, only web (http/https) and e-mail links are opened automatically.\n\n"
+            f"This link points to:\n{link.uri or '(no target)'}\n\n"
+            "Right-click the link and choose 'Copy link address' if you want to use it yourself.",
+        )
 
     # ---------------------------------------------------------------- misc
     def set_default_viewer(self) -> None:

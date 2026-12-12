@@ -7,6 +7,7 @@ the page's own /Rotate plus an optional extra view rotation into account.
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import threading
 from dataclasses import dataclass
@@ -38,6 +39,45 @@ class Word:
         return pymupdf.Rect(self.x0, self.y0, self.x1, self.y1)
 
 
+@dataclass(eq=False)
+class Link:
+    """A clickable region on a page. ``rect`` is in unrotated page space.
+
+    kind: "uri"  - web / e-mail link, target in ``uri``
+          "goto" - jump inside this document, 0-based target in ``page``
+          "file" - link to another file or a launch action (never opened automatically)
+    """
+
+    rect: pymupdf.Rect
+    kind: str
+    uri: str = ""
+    page: int = -1
+    detected: bool = False  # True when found in plain text rather than a link annotation
+
+    def describe(self) -> str:
+        if self.kind == "goto":
+            return f"Go to page {self.page + 1}"
+        return self.uri
+
+
+_URL_RE = re.compile(r"^(?:https?://|www\.)[^\s<>\"']{3,}$", re.IGNORECASE)
+_EMAIL_RE = re.compile(r"^[\w.+-]+@[\w-]+(?:\.[\w-]+)+$")
+_WRAPPERS = "()[]{}<>\"'“”‘’,;"
+
+
+def detect_uri(token: str) -> str:
+    """Return a URI if *token* (one word of page text) looks like a URL or e-mail address."""
+    token = token.strip(_WRAPPERS).rstrip(".,;:!?")
+    if token.lower().startswith("mailto:"):
+        token = token[7:]
+        return f"mailto:{token}" if _EMAIL_RE.match(token) else ""
+    if _URL_RE.match(token):
+        return token if token.lower().startswith("http") else f"https://{token}"
+    if _EMAIL_RE.match(token):
+        return f"mailto:{token}"
+    return ""
+
+
 class Document:
     def __init__(self, path: str | None = None) -> None:
         self.path = os.path.abspath(path) if path else None
@@ -45,6 +85,7 @@ class Document:
         self.doc = pymupdf.open(self.path) if self.path else pymupdf.open()
         self.modified = False
         self._words: dict[int, list[Word]] = {}
+        self._links: dict[int, list[Link]] = {}
 
     # ---- basics --------------------------------------------------------
     @property
@@ -115,8 +156,51 @@ class Document:
     def invalidate(self, pno: int | None = None) -> None:
         if pno is None:
             self._words.clear()
+            self._links.clear()
         else:
             self._words.pop(pno, None)
+            self._links.pop(pno, None)
+
+    def links(self, pno: int) -> list[Link]:
+        """Link annotations on the page plus URLs / e-mail addresses found in its text."""
+        if pno in self._links:
+            return self._links[pno]
+        with self.lock:
+            page = self.doc[pno]
+            # get_links() reports rectangles in *rotated* page space (unlike text),
+            # so bring them back to the unrotated space used everywhere else.
+            derot = page.derotation_matrix
+            try:
+                raw = page.get_links()
+            except Exception:
+                raw = []
+        found: list[Link] = []
+        for item in raw:
+            try:
+                rect = pymupdf.Rect(item["from"]) * derot
+            except Exception:
+                continue
+            kind = item.get("kind")
+            target = item.get("page")
+            if kind == pymupdf.LINK_URI and item.get("uri"):
+                found.append(Link(rect, "uri", uri=str(item["uri"])))
+            elif kind in (pymupdf.LINK_GOTO, pymupdf.LINK_NAMED) and isinstance(target, int) and 0 <= target < self.page_count:
+                found.append(Link(rect, "goto", page=target))
+            elif kind in (pymupdf.LINK_GOTOR, pymupdf.LINK_LAUNCH):
+                found.append(Link(rect, "file", uri=str(item.get("file") or item.get("uri") or "")))
+        # Plain-text URLs that the PDF's author did not turn into link annotations.
+        for word in self.words(pno):
+            uri = detect_uri(word.text)
+            if uri and not any(link.rect.intersects(word.rect) for link in found):
+                found.append(Link(word.rect, "uri", uri=uri, detected=True))
+        self._links[pno] = found
+        return found
+
+    def link_at(self, pno: int, point: pymupdf.Point) -> Link | None:
+        for link in self.links(pno):
+            if link.rect.contains(point):
+                return link
+        return None
 
     def has_text(self, pno: int) -> bool:
         with self.lock:

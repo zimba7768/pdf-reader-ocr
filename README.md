@@ -12,6 +12,11 @@ as a handler for `.pdf` files.
 - **Viewer**: continuous scrolling, zoom (fit width / fit page / custom), rotate,
   page thumbnails, bookmarks/outline, full-text search with highlighting, print,
   password-protected files, drag-and-drop, recent files, dark mode.
+- **Links**: click web and e-mail links to open them in your default browser or
+  mail app, and internal links to jump within the document. URLs and e-mail
+  addresses that appear as plain text are detected and made clickable too.
+  Only `http`, `https` and `mailto` targets are opened; links that would launch
+  local files are shown but never run.
 - **OCR** (Tesseract 5, English pack bundled):
   - run on the current page or the whole document, with a cancellable progress bar
   - recognised text in a side panel with a copy button
